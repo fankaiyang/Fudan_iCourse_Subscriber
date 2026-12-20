@@ -2,17 +2,67 @@ name: iCourse Check
 
 on:
   schedule:
-    # Every day at 19:36 BTC (UTC + 8)
-    # 设计这个奇怪的时间是为了避免整点时的github队列峰值，避免排队过久。
-    #112
+    # Beijing time 19:36, with a recovery check at 22:17.
     - cron: "36 11 * * *"
+    - cron: "17 14 * * *"
   workflow_dispatch:
 
-permissions:
-  contents: write
+# Serialize scheduled attempts without cancelling a running course check.
+concurrency:
+  group: icourse-check-${{ github.event_name == 'schedule' && 'daily' || github.run_id }}
+  cancel-in-progress: false
+
+permissions: {}
 
 jobs:
+  daily:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    outputs:
+      needed: ${{ steps.history.outputs.needed }}
+    steps:
+      - name: Check for a previous scheduled run in this evening's window
+        id: history
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CRON: ${{ github.event.schedule }}
+        shell: python
+        run: |
+          import datetime as dt
+          import json, os, subprocess
+
+          # Delayed events after midnight Beijing time still belong to the same window.
+          now = dt.datetime.now(dt.timezone.utc)
+          start = now.replace(hour=11, minute=30, second=0, microsecond=0)
+          if start > now:
+              start -= dt.timedelta(days=1)
+          url = f"repos/{os.environ['GITHUB_REPOSITORY']}/actions/workflows/check.yml/runs"
+          try:
+              data = subprocess.check_output(
+                  ["gh", "api", "--method", "GET", url, "-f", "event=schedule",
+                   "-f", "created=>=" + start.strftime("%Y-%m-%dT%H:%M:%SZ")],
+                  timeout=45)
+              previous = [r for r in json.loads(data)["workflow_runs"]
+                          if r["run_number"] < int(os.environ["GITHUB_RUN_NUMBER"])]
+              needed = not any(r["conclusion"] in ("success", "action_required")
+                               or r["status"] != "completed" for r in previous)
+          except (subprocess.SubprocessError, ValueError, KeyError):
+              # Keep the primary schedule available during a history API outage.
+              if os.environ["CRON"] != "36 11 * * *":
+                  raise
+              print("::warning::Run history unavailable. Starting primary check.")
+              needed = True
+          print("Run course check" if needed else "Skipping duplicate or pending approval.")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print(f"needed={str(needed).lower()}", file=output)
+
   check:
+    needs: daily
+    if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || needs.daily.outputs.needed == 'true') }}
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     timeout-minutes: 360
 
@@ -174,15 +224,14 @@ jobs:
           SMTP_EMAIL: ${{ secrets.SMTP_EMAIL }}
           SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
           RECEIVER_EMAIL: ${{ secrets.RECEIVER_EMAIL }}
-          # All secrets, JSON-encoded. provider_env.py exports only the
-          # vars named by config.MODEL_PROVIDERS (api_key_env /
-          # base_url_env), so user-defined providers with custom env-var
-          # names work without editing this workflow.
-          SECRETS_CONTEXT: ${{ toJSON(secrets) }}
-        run: |
-          eval "$(python scripts/provider_env.py)"
-          unset SECRETS_CONTEXT
-          python -u main.py
+          # Keep these names in sync with MODEL_PROVIDERS in src/runtime/config.py.
+          DASHSCOPE_API_KEY: ${{ secrets.DASHSCOPE_API_KEY }}
+          DASHSCOPE_BASE_URL: ${{ secrets.DASHSCOPE_BASE_URL }}
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          DEEPSEEK_BASE_URL: ${{ secrets.DEEPSEEK_BASE_URL }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_BASE_URL: ${{ secrets.GEMINI_BASE_URL }}
+        run: python -u main.py
 
       - name: Deploy database to data branch
         if: always()
